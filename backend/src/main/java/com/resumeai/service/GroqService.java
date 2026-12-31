@@ -1,7 +1,5 @@
 package com.resumeai.service;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -28,18 +26,19 @@ public class GroqService {
             LoggerFactory.getLogger(GroqService.class);
 
     private final HttpClient http = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_2)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
     private final ObjectMapper mapper;
 
-    @Value("${nvidia.api.key:}")
+    @Value("${NVIDIA_API_KEY:}")
     private String apiKey;
 
-    @Value("${nvidia.api.url}")
+    @Value("${nvidia.api.url:https://integrate.api.nvidia.com/v1/chat/completions}")
     private String apiUrl;
 
-    @Value("${nvidia.model}")
+    @Value("${nvidia.model:nvidia/nemotron-3.5-super-vl-120b-a12b}")
     private String model;
 
     @Value("${nvidia.reasoning-effort:low}")
@@ -53,43 +52,42 @@ public class GroqService {
                              String userPrompt,
                              double temperature) {
 
-        if (apiKey == null || apiKey.isBlank()
-                || apiKey.contains("PASTE_YOUR")) {
+        if (apiKey == null || apiKey.isBlank()) {
 
             log.error("NVIDIA_API_KEY is missing");
 
             throw new ResponseStatusException(
                     HttpStatus.SERVICE_UNAVAILABLE,
-                    "AI is not configured. Please contact the administrator."
+                    "NVIDIA AI is not configured."
             );
         }
 
-        ObjectNode body = mapper.createObjectNode();
-
-        body.put("model", model);
-        body.put("temperature", temperature);
-        body.put("max_tokens", 3500);
-        body.put("stream", false);
-        body.put("reasoning_effort", reasoningEffort);
-
-        body.putObject("response_format")
-                .put("type", "json_object");
-
-        ArrayNode messages = body.putArray("messages");
-
-        messages.addObject()
-                .put("role", "system")
-                .put("content", systemPrompt
-                        + "\nReturn exactly one valid JSON object without Markdown.");
-
-        messages.addObject()
-                .put("role", "user")
-                .put("content", userPrompt);
-
         try {
 
-            HttpRequest request = HttpRequest.newBuilder(
-                            URI.create(apiUrl))
+            ObjectNode body = mapper.createObjectNode();
+
+            body.put("model", model);
+            body.put("temperature", temperature);
+            body.put("max_tokens", 3500);
+            body.put("stream", false);
+            body.put("reasoning_effort", reasoningEffort);
+
+            body.putObject("response_format")
+                    .put("type", "json_object");
+
+            ArrayNode messages = body.putArray("messages");
+
+            messages.addObject()
+                    .put("role", "system")
+                    .put("content", systemPrompt
+                            + "\nReturn only a valid JSON object.");
+
+            messages.addObject()
+                    .put("role", "user")
+                    .put("content", userPrompt);
+
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(apiUrl))
                     .timeout(Duration.ofSeconds(60))
                     .header("Authorization",
                             "Bearer " + apiKey.strip())
@@ -99,35 +97,33 @@ public class GroqService {
                             mapper.writeValueAsString(body)))
                     .build();
 
-            long start = System.nanoTime();
+            long start = System.currentTimeMillis();
 
             HttpResponse<String> response = http.send(
                     request,
                     HttpResponse.BodyHandlers.ofString()
             );
 
-            int status = response.statusCode();
-
-            log.info("NVIDIA [{}] HTTP {} in {} ms",
+            log.info("NVIDIA [{}] responded {} in {} ms",
                     model,
-                    status,
-                    (System.nanoTime() - start) / 1_000_000);
+                    response.statusCode(),
+                    System.currentTimeMillis() - start);
+
+            int status = response.statusCode();
 
             if (status == 429) {
 
                 throw new ResponseStatusException(
                         HttpStatus.TOO_MANY_REQUESTS,
-                        "AI request limit reached. Please try again later."
+                        "AI is busy. Please try again later."
                 );
             }
 
             if (status == 401 || status == 403) {
 
-                log.error("Check NVIDIA_API_KEY and model access");
-
                 throw new ResponseStatusException(
                         HttpStatus.BAD_GATEWAY,
-                        "The AI service could not authenticate."
+                        "NVIDIA API authentication failed."
                 );
             }
 
@@ -135,12 +131,45 @@ public class GroqService {
 
                 throw new ResponseStatusException(
                         HttpStatus.BAD_GATEWAY,
-                        "AI service returned HTTP " + status
-                                + ". Please try again later."
+                        "NVIDIA AI returned an error: " + status
                 );
             }
 
-            return parseResponse(response.body());
+            JsonNode root = mapper.readTree(response.body());
+
+            JsonNode choice = root.path("choices").path(0);
+
+            if ("length".equals(
+                    choice.path("finish_reason").asText())) {
+
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_GATEWAY,
+                        "AI response was incomplete."
+                );
+            }
+
+            String content = choice
+                    .path("message")
+                    .path("content")
+                    .asText("");
+
+            JsonNode result = mapper.readTree(
+                    extractJson(content)
+            );
+
+            if (result == null || !result.isObject()) {
+
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_GATEWAY,
+                        "Invalid AI response."
+                );
+            }
+
+            return result;
+
+        } catch (ResponseStatusException e) {
+
+            throw e;
 
         } catch (HttpTimeoutException e) {
 
@@ -149,84 +178,36 @@ public class GroqService {
                     "AI request timed out. Please try again."
             );
 
-        } catch (JsonProcessingException e) {
-
-            throw invalidResponse();
-
         } catch (InterruptedException e) {
 
             Thread.currentThread().interrupt();
 
             throw new ResponseStatusException(
                     HttpStatus.SERVICE_UNAVAILABLE,
-                    "AI request interrupted. Please try again."
+                    "AI request was interrupted."
             );
 
         } catch (IOException e) {
 
-            log.warn("NVIDIA connection failed ({})",
+            log.error("NVIDIA request failed: {}",
                     e.getClass().getSimpleName());
 
             throw new ResponseStatusException(
                     HttpStatus.BAD_GATEWAY,
-                    "Could not reach the AI service. Please try again."
+                    "Unable to process the AI response."
             );
         }
     }
 
-    private JsonNode parseResponse(String body)
-            throws JsonProcessingException {
+    private String extractJson(String content) {
 
-        JsonNode root = mapper.readTree(body);
+        int a = content.indexOf('{');
+        int b = content.lastIndexOf('}');
 
-        if (root == null) {
-            throw invalidResponse();
+        if (a >= 0 && b > a) {
+            return content.substring(a, b + 1);
         }
 
-        JsonNode choice = root.path("choices").path(0);
-
-        if ("length".equals(choice.path("finish_reason").asText())) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_GATEWAY,
-                    "AI output was cut off. Please try a shorter input."
-            );
-        }
-
-        String content = choice.path("message")
-                .path("content")
-                .asText("")
-                .strip();
-
-        if (content.startsWith("```")
-                && content.endsWith("```")
-                && content.length() >= 6) {
-
-            content = content.substring(
-                    3, content.length() - 3
-            ).strip();
-
-            if (content.regionMatches(true, 0, "json", 0, 4)) {
-                content = content.substring(4).strip();
-            }
-        }
-
-        JsonNode result = mapper.readerFor(JsonNode.class)
-                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .readValue(content);
-
-        if (result == null || !result.isObject()) {
-            throw invalidResponse();
-        }
-
-        return result;
-    }
-
-    private ResponseStatusException invalidResponse() {
-
-        return new ResponseStatusException(
-                HttpStatus.BAD_GATEWAY,
-                "The AI returned an invalid JSON response. Please try again."
-        );
+        return content;
     }
 }
