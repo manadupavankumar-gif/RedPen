@@ -41,8 +41,11 @@ public class GroqService {
     @Value("${nvidia.model:nvidia/nemotron-3.5-super-vl-120b-a12b}")
     private String model;
 
-    @Value("${nvidia.reasoning-effort:low}")
+    @Value("${nvidia.reasoning-effort:none}")
     private String reasoningEffort;
+
+    @Value("${nvidia.max-tokens:8192}")
+    private int maxTokens;
 
     public GroqService(ObjectMapper mapper) {
         this.mapper = mapper;
@@ -68,7 +71,7 @@ public class GroqService {
 
             body.put("model", model);
             body.put("temperature", temperature);
-            body.put("max_tokens", 3500);
+            body.put("max_tokens", maxTokens);
             body.put("stream", false);
             body.put("reasoning_effort", reasoningEffort);
 
@@ -80,7 +83,11 @@ public class GroqService {
             messages.addObject()
                     .put("role", "system")
                     .put("content", systemPrompt
-                            + "\nReturn only a valid JSON object.");
+                            + "\nReturn only a complete valid JSON object."
+                            + "\nDo not include Markdown or code fences."
+                            + "\nKeep responses concise."
+                            + "\nAvoid repetitive explanations."
+                            + "\nInclude all required JSON fields.");
 
             messages.addObject()
                     .put("role", "user")
@@ -88,7 +95,7 @@ public class GroqService {
 
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(apiUrl))
-                    .timeout(Duration.ofSeconds(60))
+                    .timeout(Duration.ofSeconds(120))
                     .header("Authorization",
                             "Bearer " + apiKey.strip())
                     .header("Content-Type", "application/json")
@@ -104,12 +111,12 @@ public class GroqService {
                     HttpResponse.BodyHandlers.ofString()
             );
 
+            int status = response.statusCode();
+
             log.info("NVIDIA [{}] responded {} in {} ms",
                     model,
-                    response.statusCode(),
+                    status,
                     System.currentTimeMillis() - start);
-
-            int status = response.statusCode();
 
             if (status == 429) {
 
@@ -127,6 +134,14 @@ public class GroqService {
                 );
             }
 
+            if (status == 400) {
+
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_GATEWAY,
+                        "NVIDIA rejected the AI request."
+                );
+            }
+
             if (status != 200) {
 
                 throw new ResponseStatusException(
@@ -137,14 +152,38 @@ public class GroqService {
 
             JsonNode root = mapper.readTree(response.body());
 
-            JsonNode choice = root.path("choices").path(0);
-
-            if ("length".equals(
-                    choice.path("finish_reason").asText())) {
+            if (root == null) {
 
                 throw new ResponseStatusException(
                         HttpStatus.BAD_GATEWAY,
-                        "AI response was incomplete."
+                        "Empty response from NVIDIA."
+                );
+            }
+
+            JsonNode choice = root.path("choices").path(0);
+
+            String finishReason = choice
+                    .path("finish_reason")
+                    .asText("");
+
+            int completionTokens = root
+                    .path("usage")
+                    .path("completion_tokens")
+                    .asInt(0);
+
+            log.info("Finish reason: {}, Tokens used: {}",
+                    finishReason,
+                    completionTokens);
+
+            if ("length".equals(finishReason)) {
+
+                log.warn("NVIDIA reached token limit: {}",
+                        maxTokens);
+
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_GATEWAY,
+                        "AI response exceeded the token limit. "
+                                + "Please try a shorter input."
                 );
             }
 
@@ -153,15 +192,23 @@ public class GroqService {
                     .path("content")
                     .asText("");
 
-            JsonNode result = mapper.readTree(
-                    extractJson(content)
-            );
+            if (content.isBlank()) {
+
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_GATEWAY,
+                        "NVIDIA returned an empty response."
+                );
+            }
+
+            String json = extractJson(content);
+
+            JsonNode result = mapper.readTree(json);
 
             if (result == null || !result.isObject()) {
 
                 throw new ResponseStatusException(
                         HttpStatus.BAD_GATEWAY,
-                        "Invalid AI response."
+                        "Invalid AI response format."
                 );
             }
 
@@ -172,6 +219,8 @@ public class GroqService {
             throw e;
 
         } catch (HttpTimeoutException e) {
+
+            log.error("NVIDIA API request timed out");
 
             throw new ResponseStatusException(
                     HttpStatus.GATEWAY_TIMEOUT,
